@@ -23,6 +23,11 @@ The forwarder always evaluates candidates in this order:
 2. `ims-sh`
    - performs a live `Sh` refresh through the active `Sh` Diameter client
    - routes to `sip3gpp` when `Sh` confirms IMS registration and returns a usable S-CSCF
+   - the `Sh` lookup sends Data-Reference 10 (IMS Public Identity) by MSISDN; an HSS that
+     sends Sh-Data per ShDataType_Rel17.xsd (vectorcore-hss 1.6.0 and later) is then asked
+     Data-Reference 11 (IMS User State) and, when registered (state 1), 12 (S-CSCF name) by
+     the IMS Public Identity (TS 29.328 table 7.6.1). Older vectorcore-hss releases answer
+     with one combined document, which is read as it is. Upgrade the SMSC before the HSS.
 
 3. `sgd-built-in`
    - not a routing rule

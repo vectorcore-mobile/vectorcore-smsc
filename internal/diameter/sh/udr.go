@@ -66,23 +66,122 @@ func (c *Client) SetMSISDNEncoding(v string) {
 	c.msisdnEncoding = sgdcodec.NormalizeMSISDNEncoding(v)
 }
 
-// LookupIMSState sends a UDR for the given MSISDN and returns parsed results.
-// Returns typed Sh errors when the HSS rejects the request.
+// shKey is the User-Identity of a UDR: an MSISDN or an IMS Public Identity.
+type shKey struct {
+	msisdn         string
+	publicIdentity string
+}
+
+// pullFunc sends one UDR (Sh-Pull) and returns its UDA.
+type pullFunc func(key shKey, dataRef uint32) (*dcodec.Message, error)
+
+// LookupIMSState returns the IMS registration of an MSISDN from the HSS.
+// Returns typed Sh errors when the HSS rejects a request.
 func (c *Client) LookupIMSState(msisdn string) (*UserDataResult, error) {
 	if c.peer.State() != diameter.StateOpen {
 		return nil, fmt.Errorf("sh: peer not OPEN (state=%s)", c.peer.State())
 	}
+	return lookupIMSState(msisdn, c.pull)
+}
 
+// lookupIMSState reads the registration with Sh-Pull, from an HSS that
+// sends Sh-Data per ShDataType_Rel17.xsd (vectorcore-hss 1.6.0 and later)
+// or the legacy combined document (earlier releases):
+//
+//  1. Data-Reference 10 (IMSPublicIdentity) by MSISDN: table 7.6.1 of
+//     TS 29.328 allows the MSISDN as its access key. A legacy HSS answers
+//     every Data-Reference with the whole document (identities, IMSUserState,
+//     ShIMSData/SCSCFName), which is used as it is.
+//  2. Data-Reference 11 (IMSUserState) by IMS Public Identity: its access key
+//     is "IMS Public User Identity" only (table 7.6.1; an MSISDN gets
+//     DIAMETER_ERROR_OPERATION_NOT_ALLOWED, §6.1.1.1 step 3).
+//  3. Data-Reference 12 (S-CSCFName) by IMS Public Identity, when registered.
+//
+// A DIAMETER_SUCCESS without User-Data is data not available (§6.1.1.1 step
+// 5): no identities or no state is not registered; no S-CSCF name leaves it
+// empty (the forwarder then does not deliver over IMS).
+func lookupIMSState(msisdn string, pull pullFunc) (*UserDataResult, error) {
+	doc, err := pullUserData(pull, shKey{msisdn: msisdn}, dcodec.DataRefIMSPublicIdentity)
+	if err != nil {
+		return nil, err
+	}
+	result := &UserDataResult{MSISDN: msisdn}
+	if doc == "" {
+		return result, nil
+	}
+	data, err := parseShDataXML(doc)
+	if err != nil {
+		return nil, err
+	}
+	if data.legacy {
+		if data.MSISDN == "" {
+			data.MSISDN = msisdn
+		}
+		return &data.UserDataResult, nil
+	}
+	result.SIPAoR = data.SIPAoR
+	impu := data.SIPAoR
+	if impu == "" && len(data.identities) > 0 {
+		impu = data.identities[0]
+	}
+	if impu == "" {
+		return result, nil
+	}
+
+	doc, err = pullUserData(pull, shKey{publicIdentity: impu}, dcodec.DataRefIMSUserState)
+	if err != nil || doc == "" {
+		return resultOrErr(result, err)
+	}
+	if data, err = parseShDataXML(doc); err != nil {
+		return nil, err
+	}
+	if !data.Registered {
+		return result, nil
+	}
+	result.Registered = true
+
+	doc, err = pullUserData(pull, shKey{publicIdentity: impu}, dcodec.DataRefSCSCFName)
+	if err != nil || doc == "" {
+		return resultOrErr(result, err)
+	}
+	if data, err = parseShDataXML(doc); err != nil {
+		return nil, err
+	}
+	result.SCSCFName = data.SCSCFName
+	return result, nil
+}
+
+func resultOrErr(r *UserDataResult, err error) (*UserDataResult, error) {
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// pullUserData sends one UDR and returns the User-Data ("" when the UDA has
+// none).
+func pullUserData(pull pullFunc, key shKey, dataRef uint32) (string, error) {
+	uda, err := pull(key, dataRef)
+	if err != nil {
+		return "", err
+	}
+	return udaUserData(uda)
+}
+
+// pull sends one UDR to the HSS and waits for its UDA.
+func (c *Client) pull(key shKey, dataRef uint32) (*dcodec.Message, error) {
 	hopByHop := dcodec.NextHopByHop()
 	sessionID := dcodec.NewSessionID(c.peer.Cfg().LocalFQDN)
-	msg, err := buildUDRRequest(c.peer.Cfg(), c.peer.RemoteFQDN, c.peer.RemoteRealm, msisdn, c.msisdnEncoding, sessionID, hopByHop)
+	msg, err := buildUDRRequest(c.peer.Cfg(), c.peer.RemoteFQDN, c.peer.RemoteRealm, key, dataRef, c.msisdnEncoding, sessionID, hopByHop)
 	if err != nil {
 		return nil, err
 	}
 
 	slog.Debug("sh UDR sending",
 		"peer", c.peer.Name(),
-		"msisdn", msisdn,
+		"msisdn", key.msisdn,
+		"public_identity", key.publicIdentity,
+		"data_reference", dataRef,
 		"session_id", sessionID,
 		"hop_by_hop", hopByHop,
 	)
@@ -113,11 +212,12 @@ func (c *Client) LookupIMSState(msisdn string) (*UserDataResult, error) {
 			logAttrs = append(logAttrs, "result_code", resultCode)
 		}
 		slog.Debug("sh UDA received", logAttrs...)
-		return parseUDA(uda)
+		return uda, nil
 	case <-time.After(udrTimeout):
 		slog.Debug("sh UDR timeout",
 			"peer", c.peer.Name(),
-			"msisdn", msisdn,
+			"msisdn", key.msisdn,
+			"public_identity", key.publicIdentity,
 			"session_id", sessionID,
 			"hop_by_hop", hopByHop,
 		)
@@ -125,15 +225,22 @@ func (c *Client) LookupIMSState(msisdn string) (*UserDataResult, error) {
 	}
 }
 
-func buildUDRRequest(cfg diameter.Config, remoteFQDN, remoteRealm, msisdn string, msisdnEncoding sgdcodec.MSISDNEncoding, sessionID string, hopByHop uint32) (*dcodec.Message, error) {
-	msisdnBCD := sgdcodec.EncodeMSISDN(msisdn, msisdnEncoding)
+// buildUDRRequest builds a UDR for one Data-Reference. The User-Identity
+// carries the MSISDN (TS 29.329 §6.3.2, in the configured encoding) or the
+// Public-Identity (§6.3.1 User-Identity, TS 29.229 Public-Identity).
+func buildUDRRequest(cfg diameter.Config, remoteFQDN, remoteRealm string, key shKey, dataRef uint32, msisdnEncoding sgdcodec.MSISDNEncoding, sessionID string, hopByHop uint32) (*dcodec.Message, error) {
+	var id *dcodec.AVP
+	if key.publicIdentity != "" {
+		id = dcodec.NewString(dcodec.CodePublicIdentity, dcodec.Vendor3GPP,
+			dcodec.FlagMandatory|dcodec.FlagVendorSpecific, key.publicIdentity)
+	} else {
+		id = dcodec.NewOctetString(dcodec.CodeMSISDN, dcodec.Vendor3GPP,
+			dcodec.FlagMandatory|dcodec.FlagVendorSpecific, sgdcodec.EncodeMSISDN(key.msisdn, msisdnEncoding))
+	}
 	userIdentity, err := dcodec.NewGrouped(
 		dcodec.CodeUserIdentity, dcodec.Vendor3GPP,
 		dcodec.FlagMandatory|dcodec.FlagVendorSpecific,
-		[]*dcodec.AVP{
-			dcodec.NewOctetString(dcodec.CodeMSISDN, dcodec.Vendor3GPP,
-				dcodec.FlagMandatory|dcodec.FlagVendorSpecific, msisdnBCD),
-		},
+		[]*dcodec.AVP{id},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("sh: build User-Identity: %w", err)
@@ -150,7 +257,7 @@ func buildUDRRequest(cfg diameter.Config, remoteFQDN, remoteRealm, msisdn string
 		dcodec.NewString(dcodec.CodeDestinationRealm, 0, dcodec.FlagMandatory, remoteRealm),
 		userIdentity,
 		dcodec.NewUint32(dcodec.CodeDataReference, dcodec.Vendor3GPP,
-			dcodec.FlagMandatory|dcodec.FlagVendorSpecific, dcodec.DataRefIMSUserState),
+			dcodec.FlagMandatory|dcodec.FlagVendorSpecific, dataRef),
 	)
 
 	msg := b.Build()
@@ -175,19 +282,19 @@ func (c *Client) dispatch(p *diameter.Peer, msg *dcodec.Message) {
 	}
 }
 
-// parseUDA extracts registration state from a UDA message.
-func parseUDA(msg *dcodec.Message) (*UserDataResult, error) {
+// udaUserData returns the User-Data of a successful UDA, "" when it has
+// none (TS 29.328 §6.1.1.1 step 5: data not available, still
+// DIAMETER_SUCCESS), or the Sh error of a failed one.
+func udaUserData(msg *dcodec.Message) (string, error) {
 	if resultCode, ok := udaResultCode(msg); ok && resultCode != dcodec.DiameterSuccess {
-		return nil, shResultError(resultCode)
+		return "", shResultError(resultCode)
 	}
-
 	// User-Data AVP (vendor 10415, code 702) contains Sh-Data XML
 	udAVP := msg.FindAVP(dcodec.CodeUserData, dcodec.Vendor3GPP)
 	if udAVP == nil {
-		return nil, fmt.Errorf("sh: UDA missing User-Data AVP")
+		return "", nil
 	}
-	xmlData := string(udAVP.Data)
-	return parseShDataXML(xmlData)
+	return string(udAVP.Data), nil
 }
 
 func udaResultCode(msg *dcodec.Message) (uint32, bool) {
@@ -214,48 +321,75 @@ func udaResultCode(msg *dcodec.Message) (uint32, bool) {
 	return 0, false
 }
 
-// parseShDataXML extracts fields from the Sh-Data XML document.
-// Handles both the TS 29.328 Sh-Data format produced by VectorCore HSS.
-func parseShDataXML(xmlData string) (*UserDataResult, error) {
+// shData is a parsed Sh-Data document.
+type shData struct {
+	UserDataResult
+	identities []string
+	// legacy: the combined document of vectorcore-hss before 1.6.0
+	// (top-level IMSUserState, ShIMSData), which carries everything in the
+	// answer to any Data-Reference.
+	legacy bool
+}
+
+// parseShDataXML reads an Sh-Data document in either layout:
+//   - ShDataType_Rel17.xsd (TS 29.328 Annex D): PublicIdentifiers/
+//     IMSPublicIdentity, PublicIdentifiers/MSISDN, Sh-IMS-Data/IMSUserState,
+//     Sh-IMS-Data/SCSCFName; no namespace;
+//   - legacy vectorcore-hss: IMSUserState at the top level and
+//     ShIMSData/SCSCFName, in the urn:3gpp:ns:pss:shDataType:7.0 namespace.
+//
+// Element names are matched without namespace.
+func parseShDataXML(xmlData string) (*shData, error) {
 	type PublicIdentifiers struct {
 		Identities []string `xml:"IMSPublicIdentity"`
 		MSISDN     string   `xml:"MSISDN"`
 	}
-	type ShIMSData struct {
-		SCSCFName string `xml:"SCSCFName"`
+	type IMSData struct {
+		IMSUserState *int   `xml:"IMSUserState"`
+		SCSCFName    string `xml:"SCSCFName"`
 	}
 	type ShData struct {
 		XMLName           xml.Name          `xml:"Sh-Data"`
 		PublicIdentifiers PublicIdentifiers `xml:"PublicIdentifiers"`
-		IMSUserState      int               `xml:"IMSUserState"`
-		ShIMSData         ShIMSData         `xml:"ShIMSData"`
+		IMSUserState      *int              `xml:"IMSUserState"`
+		ShIMSData         *IMSData          `xml:"ShIMSData"`
+		ShIMSDataXSD      *IMSData          `xml:"Sh-IMS-Data"`
 	}
 
-	var shData ShData
-	if err := xml.Unmarshal([]byte(xmlData), &shData); err != nil {
+	var doc ShData
+	if err := xml.Unmarshal([]byte(xmlData), &doc); err != nil {
 		return nil, fmt.Errorf("sh: parse Sh-Data XML: %w", err)
 	}
 
-	result := &UserDataResult{
-		MSISDN:    shData.PublicIdentifiers.MSISDN,
-		SCSCFName: shData.ShIMSData.SCSCFName,
-		// Only REGISTERED counts: the UE has a registration to deliver to.
-		// REGISTERED_UNREG_SERVICES is the S-CSCF holding the profile for
-		// unregistered services (the HSS maps the Cx "unregistered" state,
-		// TS 29.228 §6.1.2.1, to it), AUTHENTICATION_PENDING has no
-		// registration yet, and an absent element reads as NOT_REGISTERED.
-		Registered: shData.IMSUserState == IMSUserStateRegistered,
+	out := &shData{identities: doc.PublicIdentifiers.Identities}
+	out.MSISDN = doc.PublicIdentifiers.MSISDN
+	state := doc.IMSUserState
+	switch {
+	case doc.ShIMSData != nil || doc.IMSUserState != nil:
+		out.legacy = true
+		if doc.ShIMSData != nil {
+			out.SCSCFName = strings.TrimSpace(doc.ShIMSData.SCSCFName)
+		}
+	case doc.ShIMSDataXSD != nil:
+		state = doc.ShIMSDataXSD.IMSUserState
+		out.SCSCFName = strings.TrimSpace(doc.ShIMSDataXSD.SCSCFName)
 	}
+	// Only REGISTERED counts: the UE has a registration to deliver to.
+	// REGISTERED_UNREG_SERVICES is the S-CSCF holding the profile for
+	// unregistered services (the HSS maps the Cx "unregistered" state,
+	// TS 29.228 §6.1.2.1, to it), AUTHENTICATION_PENDING has no
+	// registration yet, and an absent element reads as NOT_REGISTERED.
+	out.Registered = state != nil && *state == IMSUserStateRegistered
 
 	// Pick the first SIP URI from the public identities list
-	for _, id := range shData.PublicIdentifiers.Identities {
+	for _, id := range doc.PublicIdentifiers.Identities {
 		if strings.HasPrefix(id, "sip:") || strings.HasPrefix(id, "sips:") {
-			result.SIPAoR = id
+			out.SIPAoR = id
 			break
 		}
 	}
 
-	return result, nil
+	return out, nil
 }
 
 type ErrUnknownUser struct {
