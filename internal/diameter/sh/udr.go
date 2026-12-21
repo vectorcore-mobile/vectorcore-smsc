@@ -18,10 +18,14 @@ import (
 
 const udrTimeout = 5 * time.Second
 
-// IMSUserState values from Sh-Data XML (TS 29.328 §6.3.16)
+// IMSUserState values (TS 29.328 §7.6.3; ShDataType_Rel17.xsd tIMSUserState:
+// 0 NOT_REGISTERED, 1 REGISTERED, 2 REGISTERED_UNREG_SERVICES "Registered,
+// with services for unregistered", 3 AUTHENTICATION_PENDING).
 const (
-	IMSUserStateRegistered   = 0
-	IMSUserStateUnregistered = 1
+	IMSUserStateNotRegistered           = 0
+	IMSUserStateRegistered              = 1
+	IMSUserStateRegisteredUnregServices = 2
+	IMSUserStateAuthenticationPending   = 3
 )
 
 // UserDataResult holds the parsed fields from a Sh UDA User-Data XML response.
@@ -233,8 +237,13 @@ func parseShDataXML(xmlData string) (*UserDataResult, error) {
 	}
 
 	result := &UserDataResult{
-		MSISDN:     shData.PublicIdentifiers.MSISDN,
-		SCSCFName:  shData.ShIMSData.SCSCFName,
+		MSISDN:    shData.PublicIdentifiers.MSISDN,
+		SCSCFName: shData.ShIMSData.SCSCFName,
+		// Only REGISTERED counts: the UE has a registration to deliver to.
+		// REGISTERED_UNREG_SERVICES is the S-CSCF holding the profile for
+		// unregistered services (the HSS maps the Cx "unregistered" state,
+		// TS 29.228 §6.1.2.1, to it), AUTHENTICATION_PENDING has no
+		// registration yet, and an absent element reads as NOT_REGISTERED.
 		Registered: shData.IMSUserState == IMSUserStateRegistered,
 	}
 

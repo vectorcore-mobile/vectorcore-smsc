@@ -191,3 +191,42 @@ func TestParseUDAExperimentalResultReturnsUnsupportedUserData(t *testing.T) {
 		t.Fatalf("ResultCode = %d, want %d", got, want)
 	}
 }
+
+// TS 29.328 §7.6.3 / ShDataType_Rel17.xsd tIMSUserState: 0 NOT_REGISTERED,
+// 1 REGISTERED, 2 REGISTERED_UNREG_SERVICES, 3 AUTHENTICATION_PENDING. Only
+// REGISTERED is a registration to deliver to; an absent element is not one.
+func TestParseShDataXMLIMSUserState(t *testing.T) {
+	doc := func(state string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?>
+<Sh-Data>
+  <PublicIdentifiers>
+    <IMSPublicIdentity>sip:+15550100@ims.example.net</IMSPublicIdentity>
+    <MSISDN>15550100</MSISDN>
+  </PublicIdentifiers>` + state + `
+  <ShIMSData>
+    <SCSCFName>sip:scscf.ims.example.net:6060</SCSCFName>
+  </ShIMSData>
+</Sh-Data>`
+	}
+	for _, c := range []struct {
+		state string
+		want  bool
+	}{
+		{"<IMSUserState>0</IMSUserState>", false},
+		{"<IMSUserState>1</IMSUserState>", true},
+		{"<IMSUserState>2</IMSUserState>", false},
+		{"<IMSUserState>3</IMSUserState>", false},
+		{"", false},
+	} {
+		got, err := parseShDataXML(doc(c.state))
+		if err != nil {
+			t.Fatalf("%q: %v", c.state, err)
+		}
+		if got.Registered != c.want {
+			t.Errorf("%q: Registered = %v, want %v", c.state, got.Registered, c.want)
+		}
+		if got.SCSCFName != "sip:scscf.ims.example.net:6060" || got.SIPAoR != "sip:+15550100@ims.example.net" {
+			t.Errorf("%q: parsed %+v", c.state, got)
+		}
+	}
+}
