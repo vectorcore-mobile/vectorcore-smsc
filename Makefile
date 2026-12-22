@@ -1,7 +1,7 @@
 .PHONY: ui build test clean dev-ui all install uninstall
 
 BINARY  = smsc
-VERSION = 0.4.0b
+VERSION = 1.6.0
 PREFIX  = /opt/vectorcore
 BINDIR  = $(PREFIX)/bin
 ETCDIR  = $(PREFIX)/etc

@@ -30,7 +30,7 @@ Example `status` response:
 
 ```json
 {
-  "version": "0.4.0b",
+  "version": "1.6.0",
   "uptime": "2m34s",
   "uptime_sec": 154.1,
   "started_at": "2026-04-23T10:00:00Z",
